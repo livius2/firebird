@@ -126,6 +126,17 @@ AggNode* AggNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	AutoSetRestore<USHORT> autoInAggregateFunction(&dsqlScratch->inAggregateFunction,
 		static_cast<USHORT>(dsqlScratch->inAggregateFunction + 1));
 
+	const bool disableOuterGrouping = dsqlScratch->activeGroupingSpec &&
+		dsqlScratch->scopeLevel == dsqlScratch->activeGroupingScopeLevel;
+	AutoSetRestore<GroupingSpec*> autoGroupingSpec(&dsqlScratch->activeGroupingSpec,
+		disableOuterGrouping ? nullptr : dsqlScratch->activeGroupingSpec);
+	AutoSetRestore<const SortedArray<unsigned>*> autoGroupingSet(&dsqlScratch->activeGroupingSet,
+		disableOuterGrouping ? nullptr : dsqlScratch->activeGroupingSet);
+	AutoSetRestore<ValueListNode*> autoGroupingSelectList(&dsqlScratch->activeGroupingSelectList,
+		disableOuterGrouping ? nullptr : dsqlScratch->activeGroupingSelectList);
+	AutoSetRestore<USHORT> autoGroupingScopeLevel(&dsqlScratch->activeGroupingScopeLevel,
+		disableOuterGrouping ? 0 : dsqlScratch->activeGroupingScopeLevel);
+
 	return dsqlCopy(dsqlScratch);
 }
 

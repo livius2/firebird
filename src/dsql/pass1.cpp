@@ -2097,13 +2097,6 @@ namespace
 		GroupingSpec* spec, const SortedArray<unsigned>* groupingSet, ValueListNode* selectList,
 		GroupingNode* groupingNode, bool resolveDsql);
 
-	void postGroupingValidationError(const char* message)
-	{
-		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-				  Arg::Gds(isc_dsql_command_err) <<
-				  Arg::Gds(isc_random) << Arg::Str(message));
-	}
-
 	void postGroupingValidationError(const string& message)
 	{
 		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
@@ -2115,13 +2108,11 @@ namespace
 	{
 	public:
 		GroupingExpressionValidator(DsqlCompilerScratch* aDsqlScratch, GroupingSpec* aSpec,
-				const SortedArray<unsigned>* aGroupingSet, ValueListNode* aSelectList,
-				const char* aMissingContextMessage)
+				const SortedArray<unsigned>* aGroupingSet, ValueListNode* aSelectList)
 			: dsqlScratch(aDsqlScratch),
 			  spec(aSpec),
 			  groupingSet(aGroupingSet),
-			  selectList(aSelectList),
-			  missingContextMessage(aMissingContextMessage)
+			  selectList(aSelectList)
 		{
 		}
 
@@ -2166,7 +2157,8 @@ namespace
 
 			if (!spec)
 			{
-				postGroupingValidationError(missingContextMessage);
+				postGroupingValidationError(string(functionName) +
+					" is only allowed with ROLLUP, CUBE or GROUPING SETS");
 				return;
 			}
 
@@ -2198,27 +2190,20 @@ namespace
 		GroupingSpec* spec;
 		const SortedArray<unsigned>* groupingSet;
 		ValueListNode* selectList;
-		const char* missingContextMessage;
 	};
 }
 
 
 static void pass1_validate_grouping_expressions(DsqlCompilerScratch* dsqlScratch,
 	GroupingSpec* groupingSpec, const SortedArray<unsigned>* groupingSet, ValueListNode* selectList,
-	ExprNode* node, const char* missingContextMessage)
+	ExprNode* node)
 {
-	GroupingExpressionValidator(dsqlScratch, groupingSpec, groupingSet, selectList,
-		missingContextMessage).visit(node);
+	GroupingExpressionValidator(dsqlScratch, groupingSpec, groupingSet, selectList).visit(node);
 }
 
 
 namespace
 {
-	bool pass1_grouping_set_contains(const GroupingSpec::Set& set, unsigned dimension)
-	{
-		return set.dimensions.exist(dimension);
-	}
-
 	bool pass1_grouping_set_contains(const SortedArray<unsigned>& set, unsigned dimension)
 	{
 		return set.exist(dimension);
@@ -2333,6 +2318,30 @@ namespace
 		return PASS1_node_match(dsqlScratch, dsqlLeft, dsqlRight, true);
 	}
 
+	bool pass1_can_speculatively_dsql_match(const ExprNode* node)
+	{
+		if (!node)
+			return false;
+
+		if (nodeIs<AggNode>(node) || nodeIs<OverNode>(node) ||
+			nodeIs<SubQueryNode>(node) || nodeIs<ParameterNode>(node) ||
+			nodeIs<GroupingNode>(node))
+		{
+			return false;
+		}
+
+		NodeRefsHolder holder;
+		const_cast<ExprNode*>(node)->getChildren(holder, true);
+
+		for (auto child : holder.refs)
+		{
+			if (!pass1_can_speculatively_dsql_match(*child))
+				return false;
+		}
+
+		return true;
+	}
+
 	bool pass1_grouping_dimension_matches(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
 		ValueListNode* selectList, const GroupingSpec::Dimension& dimension,
 		ValueExprNode* resolvedNode, bool resolveDsql, bool resolveDimensionPosition)
@@ -2349,8 +2358,24 @@ namespace
 			return true;
 		}
 
-		return resolveDsql &&
-			pass1_dsql_grouping_items_match(dsqlScratch, dimensionExpr, resolvedNode);
+		if (!resolveDsql || !dimensionExpr || !resolvedNode)
+			return false;
+
+		if (dimensionExpr->getType() != resolvedNode->getType() &&
+			!nodeIs<FieldNode>(dimensionExpr) && !nodeIs<FieldNode>(resolvedNode) &&
+			!nodeIs<DerivedFieldNode>(dimensionExpr) && !nodeIs<DerivedFieldNode>(resolvedNode) &&
+			!nodeIs<DsqlAliasNode>(dimensionExpr) && !nodeIs<DsqlAliasNode>(resolvedNode))
+		{
+			return false;
+		}
+
+		if (!pass1_can_speculatively_dsql_match(dimensionExpr) ||
+			!pass1_can_speculatively_dsql_match(resolvedNode))
+		{
+			return false;
+		}
+
+		return pass1_dsql_grouping_items_match(dsqlScratch, dimensionExpr, resolvedNode);
 	}
 
 	bool pass1_find_grouping_dimension_match(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
@@ -3204,10 +3229,15 @@ namespace
 ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 {
 	if (!activeGroupingSpec || !activeGroupingSet)
-		return NULL;
+		return nullptr;
 
-	if (scopeLevel != activeGroupingScopeLevel)
-		return NULL;
+	const auto resolvedField = nodeAs<FieldNode>(node);
+	const bool correlatedOuterField = resolvedField && resolvedField->dsqlContext &&
+		scopeLevel > activeGroupingScopeLevel &&
+		resolvedField->dsqlContext->ctx_scope_level == activeGroupingScopeLevel;
+
+	if (scopeLevel != activeGroupingScopeLevel && !correlatedOuterField)
+		return nullptr;
 
 	if (auto aliasNode = nodeAs<DsqlAliasNode>(node))
 	{
@@ -3225,7 +3255,7 @@ ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 			return newAlias;
 		}
 
-		return NULL;
+		return nullptr;
 	}
 
 	auto groupingNode = nodeAs<GroupingNode>(node);
@@ -3265,15 +3295,21 @@ ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 			activeGroupingSelectList, groupingNode, true);
 	}
 
-	if (inWhereClause || inGroupByClause || inAggregateFunction)
-		return NULL;
+	if (!correlatedOuterField && (inWhereClause || inGroupByClause || inAggregateFunction))
+		return nullptr;
 
 	if (pass1_find_grouping_dimension_match(this, activeGroupingSpec,
-			activeGroupingSelectList, node, activeGroupingSet, dimension, present, true, false,
-			true) &&
+			activeGroupingSelectList, node, activeGroupingSet, dimension, present,
+			!correlatedOuterField, false, true) &&
 		!present)
 	{
 		dsc desc;
+
+		if (correlatedOuterField)
+		{
+			DsqlDescMaker::fromNode(this, &desc, resolvedField, true);
+			return pass1_make_typed_null(desc);
+		}
 
 		GroupingSpec* groupingSpec = activeGroupingSpec;
 		ActiveGroupingContextDisabler disableGrouping(this);
@@ -3299,7 +3335,7 @@ ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 		return nullValue;
 	}
 
-	return NULL;
+	return nullptr;
 }
 
 static bool pass1_contains_window_function(DsqlCompilerScratch* dsqlScratch, ExprNode* node)
@@ -3377,8 +3413,11 @@ static ValueListNode* pass1_make_grouping_window_select_list(DsqlCompilerScratch
 static void pass1_append_grouping_window_dependency(DsqlCompilerScratch* dsqlScratch, MemoryPool& pool,
 	ValueListNode* selectList, ValueExprNode* node)
 {
-	if (!selectList || !node || nodeIs<OverNode>(node) || nodeIs<SubQueryNode>(node))
+	if (!selectList || !node || nodeIs<OverNode>(node) || nodeIs<SubQueryNode>(node) ||
+		nodeIs<LiteralNode>(node) || nodeIs<NullNode>(node))
+	{
 		return;
+	}
 
 	SLONG position = 0;
 
@@ -3397,8 +3436,30 @@ static void pass1_append_grouping_window_dependency(DsqlCompilerScratch* dsqlScr
 	}
 }
 
+static void pass1_append_grouping_window_expr_dependencies(DsqlCompilerScratch* dsqlScratch,
+	MemoryPool& pool, ValueListNode* selectList, ExprNode* expr)
+{
+	if (!expr || nodeIs<SubQueryNode>(expr) || nodeIs<OverNode>(expr))
+		return;
+
+	if (auto value = pass1_as_value_expr(expr))
+	{
+		pass1_append_grouping_window_dependency(dsqlScratch, pool, selectList, value);
+		return;
+	}
+
+	NodeRefsHolder holder(dsqlScratch->getPool());
+	expr->getChildren(holder, true);
+
+	for (auto child : holder.refs)
+		pass1_append_grouping_window_expr_dependencies(dsqlScratch, pool, selectList, *child);
+}
+
+static void pass1_append_grouping_window_dependencies(DsqlCompilerScratch* dsqlScratch,
+	MemoryPool& pool, ValueListNode* selectList, ExprNode* node);
+
 static void pass1_append_grouping_window_order_dependencies(DsqlCompilerScratch* dsqlScratch,
-	MemoryPool& pool, ValueListNode* selectList, ValueListNode* order)
+	MemoryPool& pool, ValueListNode* selectList, ValueListNode* order, bool outerOrder = false)
 {
 	if (!order)
 		return;
@@ -3410,7 +3471,22 @@ static void pass1_append_grouping_window_order_dependencies(DsqlCompilerScratch*
 		if (const auto orderNode = nodeAs<OrderNode>(value))
 			value = orderNode->value;
 
-		pass1_append_grouping_window_dependency(dsqlScratch, pool, selectList, value);
+		if (const auto collateNode = nodeAs<CollateNode>(value))
+			value = collateNode->arg;
+
+		if (outerOrder)
+		{
+			if (auto literal = nodeAs<LiteralNode>(value))
+			{
+				if (literal->litDesc.dsc_dtype == dtype_long)
+					continue;
+			}
+		}
+
+		if (pass1_contains_window_function(dsqlScratch, value))
+			pass1_append_grouping_window_dependencies(dsqlScratch, pool, selectList, value);
+		else
+			pass1_append_grouping_window_dependency(dsqlScratch, pool, selectList, value);
 	}
 }
 
@@ -3444,7 +3520,7 @@ static void pass1_append_grouping_window_clause_dependencies(DsqlCompilerScratch
 static void pass1_append_grouping_window_dependencies(DsqlCompilerScratch* dsqlScratch,
 	MemoryPool& pool, ValueListNode* selectList, ExprNode* node)
 {
-	if (!node || nodeIs<SubQueryNode>(node))
+	if (!node || nodeIs<SubQueryNode>(node) || !pass1_contains_window_function(dsqlScratch, node))
 		return;
 
 	if (auto overNode = nodeAs<OverNode>(node))
@@ -3455,10 +3531,7 @@ static void pass1_append_grouping_window_dependencies(DsqlCompilerScratch* dsqlS
 			overNode->aggExpr->getChildren(holder, true);
 
 			for (auto child : holder.refs)
-			{
-				if (auto value = pass1_as_value_expr(*child))
-					pass1_append_grouping_window_dependency(dsqlScratch, pool, selectList, value);
-			}
+				pass1_append_grouping_window_expr_dependencies(dsqlScratch, pool, selectList, *child);
 		}
 
 		pass1_append_grouping_window_clause_dependencies(dsqlScratch, pool, selectList,
@@ -3585,6 +3658,17 @@ private:
 			{
 				if (auto orderNode = nodeAs<OrderNode>(*item))
 				{
+					ValueExprNode* orderValue = orderNode->value;
+
+					if (const auto collateNode = nodeAs<CollateNode>(orderValue))
+						orderValue = collateNode->arg;
+
+					if (auto literal = nodeAs<LiteralNode>(orderValue))
+					{
+						if (literal->litDesc.dsc_dtype == dtype_long)
+							continue;
+					}
+
 					remapRef(reinterpret_cast<ExprNode**>(orderNode->value.getAddress()), true,
 						preserveWindowAliases);
 					continue;
@@ -3827,7 +3911,8 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 			inputRse->dsqlSelectList);
 		pass1_append_grouping_window_dependencies(dsqlScratch, pool, branchSelectList,
 			inputRse->dsqlNamedWindows);
-		pass1_append_grouping_window_order_dependencies(dsqlScratch, pool, branchSelectList, order);
+		pass1_append_grouping_window_order_dependencies(dsqlScratch, pool, branchSelectList, order,
+			true);
 	}
 
 	ValueListNode* unionOrder = hasWindow ? NULL :
@@ -3857,7 +3942,12 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		branch->dsqlGroupingSpec = spec;
 		branch->dsqlGroupingSet = &set.dimensions;
 		branch->dsqlGroupingSelectList = inputRse->dsqlSelectList;
-		branch->dsqlGroupingOrder = (!hasWindow && selectListExpands) ? order : NULL;
+		branch->dsqlGroupingOrder = (!hasWindow && selectListExpands) ? order : nullptr;
+		if (!hasWindow && !selectListExpands && branchSelectList &&
+			branchSelectList->items.getCount() > visibleSelectItems)
+		{
+			branch->dsqlVisibleSelectItems = visibleSelectItems;
+		}
 		branch->dsqlHaving = inputRse->dsqlHaving;
 		branch->dsqlNamedWindows = hasWindow ? NULL : inputRse->dsqlNamedWindows;
 		branch->rse_plan = inputRse->rse_plan;
@@ -4181,6 +4271,7 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 			tableValueFunctionNode->dsqlContext = context;
 			return tableValueFunctionNode;
 	}
+	//// TODO: LocalTableSourceNode
 
 	fb_assert(false);
 	return NULL;
@@ -4265,14 +4356,16 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (inputRse->dsqlGrouping && inputRse->dsqlGrouping->hasAdvancedGrouping())
 		return pass1_lower_grouping_sets(dsqlScratch, inputRse, order, rows, updateLock, skipLocked, flags);
 
+	const bool hasActiveGrouping = inputRse->dsqlGroupingSpec != nullptr;
+
 	AutoSetRestore<GroupingSpec*> autoGroupingSpec(&dsqlScratch->activeGroupingSpec,
-		inputRse->dsqlGroupingSpec.getObject());
+		hasActiveGrouping ? inputRse->dsqlGroupingSpec.getObject() : dsqlScratch->activeGroupingSpec);
 	AutoSetRestore<const SortedArray<unsigned>*> autoGroupingSet(&dsqlScratch->activeGroupingSet,
-		inputRse->dsqlGroupingSet);
+		hasActiveGrouping ? inputRse->dsqlGroupingSet : dsqlScratch->activeGroupingSet);
 	AutoSetRestore<ValueListNode*> autoGroupingSelectList(&dsqlScratch->activeGroupingSelectList,
-		inputRse->dsqlGroupingSelectList.getObject());
+		hasActiveGrouping ? inputRse->dsqlGroupingSelectList.getObject() : dsqlScratch->activeGroupingSelectList);
 	AutoSetRestore<USHORT> autoGroupingScopeLevel(&dsqlScratch->activeGroupingScopeLevel,
-		dsqlScratch->scopeLevel);
+		hasActiveGrouping ? dsqlScratch->scopeLevel : dsqlScratch->activeGroupingScopeLevel);
 
 	// Save the original base of the context stack and process relations
 
@@ -4325,7 +4418,13 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (inputRse->dsqlWhere)
 	{
 		++dsqlScratch->inWhereClause;
-		rse->dsqlWhere = Node::doDsqlPass(dsqlScratch, inputRse->dsqlWhere, false);
+		if (hasActiveGrouping)
+		{
+			ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
+			rse->dsqlWhere = Node::doDsqlPass(dsqlScratch, inputRse->dsqlWhere, false);
+		}
+		else
+			rse->dsqlWhere = Node::doDsqlPass(dsqlScratch, inputRse->dsqlWhere, false);
 		--dsqlScratch->inWhereClause;
 
 		// AB: An aggregate pointing to it's own parent_context isn't
@@ -4484,8 +4583,17 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		// if there are positions in the group by clause then replace them
 		// by the (newly pass) items from the select_list
 		++dsqlScratch->inGroupByClause;
-		aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
-			groupingSelectList);
+		if (hasActiveGrouping)
+		{
+			ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
+			aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
+				groupingSelectList);
+		}
+		else
+		{
+			aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
+				groupingSelectList);
+		}
 		--dsqlScratch->inGroupByClause;
 
 		// GROUP BY () still forces aggregation, but has no grouping keys.
@@ -4505,15 +4613,11 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	}
 
 	GroupingSpec* groupingSpec = inputRse->dsqlGroupingSpec.getObject();
-	const char* missingGroupingContext =
-		"GROUPING is only allowed with ROLLUP, CUBE or GROUPING SETS";
 
 	pass1_validate_grouping_expressions(dsqlScratch, groupingSpec, inputRse->dsqlGroupingSet,
-		groupingSelectList,
-		rse->dsqlSelectList,
-		missingGroupingContext);
+		groupingSelectList, rse->dsqlSelectList);
 	pass1_validate_grouping_expressions(dsqlScratch, groupingSpec, inputRse->dsqlGroupingSet,
-		groupingSelectList, rse->dsqlOrder, missingGroupingContext);
+		groupingSelectList, rse->dsqlOrder);
 
 	// Parse a user-specified access PLAN
 	if (inputRse->rse_plan)
@@ -4557,17 +4661,22 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 
 		// AB: Check for invalid constructions inside selected-items list
 		ValueListNode* valueList = parentRse->dsqlSelectList;
+		const FB_SIZE_T hiddenOrderStart =
+			visibleSelectItems ? visibleSelectItems : inputRse->dsqlVisibleSelectItems;
 
 		{ // scope block
-			NestConst<ValueExprNode>* ptr = valueList->items.begin();
-			for (const NestConst<ValueExprNode>* const end = valueList->items.end(); ptr != end; ++ptr)
+			for (FB_SIZE_T idx = 0; idx < valueList->items.getCount(); ++idx)
 			{
-				if (InvalidReferenceFinder::find(dsqlScratch, parent_context, aggregate->dsqlGroup, *ptr))
+				if (InvalidReferenceFinder::find(dsqlScratch, parent_context, aggregate->dsqlGroup,
+						valueList->items[idx]))
 				{
-					// Invalid expression in the select list
+					const char* clauseName = (hiddenOrderStart && idx >= hiddenOrderStart) ?
+						"ORDER BY clause" : "select list";
+
+					// Invalid expression in the select list / ORDER BY clause
 					// (not contained in either an aggregate or the GROUP BY clause)
 					ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-							  Arg::Gds(isc_dsql_agg_column_err) << Arg::Str("select list"));
+							  Arg::Gds(isc_dsql_agg_column_err) << Arg::Str(clauseName));
 				}
 			}
 		} // end scope block
@@ -4607,8 +4716,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 			--dsqlScratch->inHavingClause;
 
 			pass1_validate_grouping_expressions(dsqlScratch, groupingSpec,
-				inputRse->dsqlGroupingSet, groupingSelectList, parentRse->dsqlWhere,
-				missingGroupingContext);
+				inputRse->dsqlGroupingSet, groupingSelectList, parentRse->dsqlWhere);
 
 			ExprNode::doDsqlFieldRemapper(remapper, parentRse->dsqlWhere);
 

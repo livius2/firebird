@@ -1027,7 +1027,7 @@ public:
 class GroupingNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>
 {
 public:
-	explicit GroupingNode(MemoryPool& pool, ValueListNode* aArgs = NULL,
+	explicit GroupingNode(MemoryPool& pool, ValueListNode* aArgs = nullptr,
 			bool aDsqlGroupingIdFunction = false)
 		: TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>(pool),
 		  args(aArgs),
@@ -1142,8 +1142,8 @@ public:
 		: TypedNode<ValueExprNode, ExprNode::TYPE_ALIAS>(pool),
 		  name(aName),
 		  value(aValue),
-		  dsqlGroupingExpression(NULL),
-		  implicitJoin(NULL)
+		  dsqlGroupingExpression(nullptr),
+		  implicitJoin(nullptr)
 	{
 	}
 

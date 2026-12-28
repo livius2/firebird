@@ -6378,7 +6378,23 @@ ValueExprNode* FieldNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		return node->dsqlPass(dsqlScratch);
 	}
 	else
-		return internalDsqlPass(dsqlScratch, NULL);
+	{
+		ValueExprNode* value = internalDsqlPass(dsqlScratch, nullptr);
+
+		if (auto resolvedField = nodeAs<FieldNode>(value))
+		{
+			if (dsqlScratch->activeGroupingSpec &&
+				resolvedField->dsqlContext &&
+				dsqlScratch->scopeLevel > dsqlScratch->activeGroupingScopeLevel &&
+				resolvedField->dsqlContext->ctx_scope_level == dsqlScratch->activeGroupingScopeLevel)
+			{
+				if (ValueExprNode* groupedValue = dsqlScratch->makeGroupingValue(resolvedField))
+					return groupedValue;
+			}
+		}
+
+		return value;
+	}
 }
 
 // Resolve a field name to an available context.
@@ -7952,10 +7968,11 @@ ValueExprNode* GroupingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	if (ValueExprNode* value = dsqlScratch->makeGroupingValue(this))
 		return value;
 
-	GroupingNode* node = FB_NEW_POOL(dsqlScratch->getPool()) GroupingNode(dsqlScratch->getPool(),
-		doDsqlPass(dsqlScratch, args), dsqlGroupingIdFunction);
-	node->setDsqlDesc();
-	return node;
+	ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+			  Arg::Gds(isc_dsql_command_err) <<
+			  Arg::Gds(isc_random) <<
+			  Arg::Str(string(functionName) +
+				  " is only allowed with ROLLUP, CUBE or GROUPING SETS"));
 }
 
 void GroupingNode::setParameterName(dsql_par* parameter) const
@@ -7988,7 +8005,7 @@ void GroupingNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* /*csb*/, dsc* d
 ValueExprNode* GroupingNode::copy(thread_db* tdbb, NodeCopier& copier) const
 {
 	GroupingNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) GroupingNode(
-		*tdbb->getDefaultPool(), NULL, dsqlGroupingIdFunction);
+		*tdbb->getDefaultPool(), nullptr, dsqlGroupingIdFunction);
 	node->args = copier.copy(tdbb, args);
 	node->setDsqlDesc();
 	return node;
@@ -8058,7 +8075,7 @@ ValueExprNode* GroupingNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 dsc* GroupingNode::execute(thread_db* /*tdbb*/, Request* /*request*/) const
 {
 	fb_assert(false);
-	return NULL;
+	return nullptr;
 }
 
 
